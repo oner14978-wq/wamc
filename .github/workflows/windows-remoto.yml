@@ -1,99 +1,61 @@
-#Requires -RunAsAdministrator
-# ============================================================
-# PC virtual (Hyper-V) com Windows 11, 4 GB de RAM, GPU e conta
-# Rode no PowerShell como Administrador, no PC real (Windows Pro)
-# ============================================================
+# Salve como: .github/workflows/windows-gpu.yml
+# Roda somente no GitHub Actions (nada é executado no seu PC).
 
-# ---------- CONFIGURAÇÕES (edite aqui) ----------
-$nome        = "MeuPC"
-$iso         = "C:\ISOs\Windows11.iso"     # ISO baixada da Microsoft
-$pastaVM     = "C:\VMs"
-$ram         = 4GB
-$cpus        = 4
-$disco       = 80GB
-$usuarioNovo = "meuusuario"                # conta que será criada no Windows virtual
-$padraoDriver = "nv_dispi*"                # NVIDIA: nv_dispi* | AMD: u0* | Intel: iigd_dch*
-# -------------------------------------------------
+name: Windows com GPU e conta
 
-$ErrorActionPreference = "Stop"
-$vhd = Join-Path $pastaVM "$nome.vhdx"
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "Nome do runner (GPU = runner maior que você criou; teste sem GPU = windows-latest)"
+        required: true
+        default: "windows-gpu"
+      usuario:
+        description: "Nome da conta a criar"
+        required: true
+        default: "meuusuario"
 
-# 0. Verificações
-if (-not (Get-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V-All).State -eq "Enabled") {
-    Write-Host "Ativando Hyper-V... reinicie o PC e rode o script de novo."
-    Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V-All -NoRestart
-    return
-}
-if (-not (Test-Path $iso)) { throw "ISO não encontrada: $iso" }
-New-Item -ItemType Directory -Path $pastaVM -Force | Out-Null
+jobs:
+  windows:
+    runs-on: ${{ github.event.inputs.runner }}
+    timeout-minutes: 60
 
-# 1. Criar o PC virtual
-New-VM -Name $nome -MemoryStartupBytes $ram -Generation 2 `
-    -NewVHDPath $vhd -NewVHDSizeBytes $disco | Out-Null
-Set-VMProcessor -VMName $nome -Count $cpus
-Set-VMMemory -VMName $nome -DynamicMemoryEnabled $false
-Set-VM -Name $nome -CheckpointType Disabled `
-    -GuestControlledCacheTypes $true `
-    -LowMemoryMappedIoSpace 1GB -HighMemoryMappedIoSpace 32GB
-Enable-VMIntegrationService -VMName $nome -Name "Interface de Serviço de Convidado", "Guest Service Interface" -ErrorAction SilentlyContinue
+    steps:
+      - name: Informações do PC (RAM, CPU, Windows)
+        shell: powershell
+        run: |
+          $os  = Get-CimInstance Win32_OperatingSystem
+          $cpu = Get-CimInstance Win32_Processor
+          Write-Host "Windows: $($os.Caption) $($os.Version)"
+          Write-Host "CPU: $($cpu.Name) ($($cpu.NumberOfLogicalProcessors) núcleos)"
+          Write-Host ("RAM total: {0:N1} GB" -f ($os.TotalVisibleMemorySize / 1MB))
 
-# 2. TPM (exigido pelo Windows 11)
-Set-VMKeyProtector -VMName $nome -NewLocalKeyProtector
-Enable-VMTPM -VMName $nome
+      - name: Criar conta de usuário
+        shell: powershell
+        env:
+          SENHA: ${{ secrets.SENHA_CONTA }}
+          USUARIO: ${{ github.event.inputs.usuario }}
+        run: |
+          if ([string]::IsNullOrEmpty($env:SENHA)) { throw "Crie o secret SENHA_CONTA (Settings > Secrets and variables > Actions)." }
+          $senha = ConvertTo-SecureString $env:SENHA -AsPlainText -Force
+          if (-not (Get-LocalUser -Name $env:USUARIO -ErrorAction SilentlyContinue)) {
+            New-LocalUser -Name $env:USUARIO -Password $senha -FullName $env:USUARIO -PasswordNeverExpires
+          }
+          Add-LocalGroupMember -Group "Administrators" -Member $env:USUARIO -ErrorAction SilentlyContinue
+          Get-LocalUser -Name $env:USUARIO | Format-List Name, Enabled, FullName
 
-# 3. Placa de vídeo (GPU compartilhada com o PC real)
-Add-VMGpuPartitionAdapter -VMName $nome
+      - name: Verificar placa de vídeo
+        shell: powershell
+        run: |
+          Get-CimInstance Win32_VideoController | Format-Table Name, DriverVersion, AdapterRAM -AutoSize
+          if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
+            nvidia-smi
+          } else {
+            Write-Warning "nvidia-smi não encontrado: este runner não tem GPU NVIDIA."
+          }
 
-# 4. ISO e boot
-$dvd = Add-VMDvdDrive -VMName $nome -Path $iso -Passthru
-Set-VMFirmware -VMName $nome -FirstBootDevice $dvd
-
-Start-VM $nome
-vmconnect.exe localhost $nome
-
-Write-Host ""
-Write-Host "PC virtual iniciado. Instale o Windows na janela que abriu."
-Write-Host "Na instalação, crie uma conta de administrador temporária."
-Read-Host "Quando o Windows estiver instalado e na área de trabalho, aperte Enter"
-
-# 5. Entrar no Windows virtual (PowerShell Direct)
-Write-Host "Digite a conta de administrador que você criou na instalação:"
-$credAdmin = Get-Credential
-
-# 6. Criar a conta de usuário dentro do Windows virtual
-$senhaNova = Read-Host "Senha da nova conta '$usuarioNovo'" -AsSecureString
-Invoke-Command -VMName $nome -Credential $credAdmin -ArgumentList $usuarioNovo, $senhaNova -ScriptBlock {
-    param($u, $s)
-    if (-not (Get-LocalUser -Name $u -ErrorAction SilentlyContinue)) {
-        New-LocalUser -Name $u -Password $s -FullName $u -PasswordNeverExpires
-    }
-    Add-LocalGroupMember -Group "Administradores" -Member $u -ErrorAction SilentlyContinue
-    Add-LocalGroupMember -Group "Administrators" -Member $u -ErrorAction SilentlyContinue
-}
-Write-Host "Conta '$usuarioNovo' criada."
-
-# 7. Copiar o driver da GPU do PC real para o virtual
-$origem = Get-ChildItem "C:\Windows\System32\DriverStore\FileRepository" -Directory |
-          Where-Object Name -like $padraoDriver | Select-Object -First 1
-if ($origem) {
-    $zip = Join-Path $env:TEMP "driver-gpu.zip"
-    if (Test-Path $zip) { Remove-Item $zip -Force }
-    Compress-Archive -Path $origem.FullName -DestinationPath $zip
-    Copy-VMFile -VMName $nome -SourcePath $zip -DestinationPath "C:\driver-gpu.zip" `
-        -FileSource Host -CreateFullPath -Force
-    Invoke-Command -VMName $nome -Credential $credAdmin -ArgumentList $origem.Name -ScriptBlock {
-        param($pasta)
-        $dest = "C:\Windows\System32\HostDriverStore\FileRepository"
-        New-Item -ItemType Directory -Path $dest -Force | Out-Null
-        Expand-Archive -Path "C:\driver-gpu.zip" -DestinationPath $dest -Force
-        Remove-Item "C:\driver-gpu.zip" -Force
-    }
-    Write-Host "Driver copiado: $($origem.Name)"
-} else {
-    Write-Warning "Driver não encontrado com o padrão '$padraoDriver'. Copie a pasta manualmente."
-}
-
-# 8. Reiniciar para a GPU funcionar
-Restart-VM -Name $nome -Force
-Write-Host ""
-Write-Host "Pronto! Verifique a GPU no Gerenciador de Tarefas > Desempenho."
+      - name: Seus comandos aqui
+        shell: powershell
+        run: |
+          Write-Host "Coloque aqui o que você quer executar neste Windows."
+          
