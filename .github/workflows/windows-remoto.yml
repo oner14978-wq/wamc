@@ -1,86 +1,99 @@
-name: Windows Remoto
+#Requires -RunAsAdministrator
+# ============================================================
+# PC virtual (Hyper-V) com Windows 11, 4 GB de RAM, GPU e conta
+# Rode no PowerShell como Administrador, no PC real (Windows Pro)
+# ============================================================
 
-on:
-  workflow_dispatch:
-    inputs:
-      minutos:
-        description: "Minutos ligado (max 340)"
-        default: "300"
-      nome_pc:
-        description: "Nome no Tailscale"
-        default: pc-github
+# ---------- CONFIGURAÇÕES (edite aqui) ----------
+$nome        = "MeuPC"
+$iso         = "C:\ISOs\Windows11.iso"     # ISO baixada da Microsoft
+$pastaVM     = "C:\VMs"
+$ram         = 4GB
+$cpus        = 4
+$disco       = 80GB
+$usuarioNovo = "meuusuario"                # conta que será criada no Windows virtual
+$padraoDriver = "nv_dispi*"                # NVIDIA: nv_dispi* | AMD: u0* | Intel: iigd_dch*
+# -------------------------------------------------
 
-jobs:
-  pc:
-    runs-on: windows-2025
-    timeout-minutes: 355
-    steps:
-      - name: Preparar PC (usuario, RDP, Tailscale)
-        shell: pwsh
-        env:
-          TS_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
-        run: |
-          if (-not $env:TS_KEY.StartsWith('tskey-')) { Write-Error 'TAILSCALE_AUTH_KEY invalida'; exit 1 }
-          $senha = 'Gamer2026Abc'
-          "RDP_PASS=$senha" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
-          $sec = ConvertTo-SecureString $senha -AsPlainText -Force
-          if (Get-LocalUser Rafael -ErrorAction SilentlyContinue) { Set-LocalUser Rafael -Password $sec }
-          else { New-LocalUser Rafael -Password $sec -PasswordNeverExpires | Out-Null }
-          Add-LocalGroupMember Administrators Rafael -ErrorAction SilentlyContinue
-          Add-LocalGroupMember 'Remote Desktop Users' Rafael -ErrorAction SilentlyContinue
-          Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server' fDenyTSConnections 0
-          Enable-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue
-          Start-Service TermService -ErrorAction SilentlyContinue
+$ErrorActionPreference = "Stop"
+$vhd = Join-Path $pastaVM "$nome.vhdx"
 
-          echo "::add-mask::$env:TS_KEY"
-          $msi = "$env:TEMP\ts.msi"
-          Invoke-WebRequest -UseBasicParsing 'https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi' -OutFile $msi
-          Start-Process msiexec.exe "/i `"$msi`" /quiet /norestart" -Wait
-          $ts = 'C:\Program Files\Tailscale\tailscale.exe'
-          Start-Service Tailscale -ErrorAction SilentlyContinue
-          Start-Sleep 10
-          for ($i = 1; $i -le 5; $i++) {
-            & $ts up --auth-key="$env:TS_KEY" --hostname='${{ inputs.nome_pc }}' --unattended --reset --timeout=60s
-            if ($LASTEXITCODE -eq 0) { break }
-            Start-Sleep 10
-          }
-          $ip = & $ts ip -4 | Select-Object -First 1
-          "TS_IP=$ip" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
-          Write-Host "IP: $ip | Conta: Rafael | Senha: $senha"
-          Write-Host "::notice title=Acesso::Conta Rafael | Senha $senha | IP $ip"
+# 0. Verificações
+if (-not (Get-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V-All).State -eq "Enabled") {
+    Write-Host "Ativando Hyper-V... reinicie o PC e rode o script de novo."
+    Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V-All -NoRestart
+    return
+}
+if (-not (Test-Path $iso)) { throw "ISO não encontrada: $iso" }
+New-Item -ItemType Directory -Path $pastaVM -Force | Out-Null
 
-      - name: Blender com OpenGL por software
-        shell: pwsh
-        continue-on-error: true
-        run: |
-          $rel = Invoke-RestMethod 'https://api.github.com/repos/pal1000/mesa-dist-win/releases/latest'
-          $a = $rel.assets | Where-Object { $_.name -like '*release-msvc.7z' } | Select-Object -First 1
-          Invoke-WebRequest -UseBasicParsing $a.browser_download_url -OutFile "$env:TEMP\mesa.7z"
-          & 'C:\Program Files\7-Zip\7z.exe' x "$env:TEMP\mesa.7z" '-oC:\Mesa' -y | Out-Null
-          choco install blender -y --no-progress
-          $bl = Get-ChildItem 'C:\Program Files\Blender Foundation' -Directory | Select-Object -First 1
-          foreach ($f in 'opengl32.dll','libgallium_wgl.dll','libglapi.dll') {
-            if (Test-Path "C:\Mesa\x64\$f") { Copy-Item "C:\Mesa\x64\$f" $bl.FullName -Force; Write-Host "Copiado $f" }
-          }
-          setx /M GALLIUM_DRIVER llvmpipe | Out-Null
-          setx /M MESA_GL_VERSION_OVERRIDE 4.5 | Out-Null
-          setx /M MESA_GLSL_VERSION_OVERRIDE 450 | Out-Null
+# 1. Criar o PC virtual
+New-VM -Name $nome -MemoryStartupBytes $ram -Generation 2 `
+    -NewVHDPath $vhd -NewVHDSizeBytes $disco | Out-Null
+Set-VMProcessor -VMName $nome -Count $cpus
+Set-VMMemory -VMName $nome -DynamicMemoryEnabled $false
+Set-VM -Name $nome -CheckpointType Disabled `
+    -GuestControlledCacheTypes $true `
+    -LowMemoryMappedIoSpace 1GB -HighMemoryMappedIoSpace 32GB
+Enable-VMIntegrationService -VMName $nome -Name "Interface de Serviço de Convidado", "Guest Service Interface" -ErrorAction SilentlyContinue
 
-      - name: Epic Games Launcher
-        shell: pwsh
-        continue-on-error: true
-        run: |
-          $m = "$env:TEMP\epic.msi"
-          Invoke-WebRequest -UseBasicParsing 'https://launcher-public-service-prod06.ol.epicgames.com/launcher/api/installer/download/EpicGamesLauncherInstaller.msi' -OutFile $m
-          Start-Process msiexec.exe "/i `"$m`" /qn /norestart" -Wait
+# 2. TPM (exigido pelo Windows 11)
+Set-VMKeyProtector -VMName $nome -NewLocalKeyProtector
+Enable-VMTPM -VMName $nome
 
-      - name: Manter ligado
-        shell: pwsh
-        run: |
-          $total = [int]'${{ inputs.minutos }}'
-          $cron = [Diagnostics.Stopwatch]::StartNew()
-          while ($cron.Elapsed.TotalMinutes -lt $total) {
-            Start-Sleep 300
-            Write-Host "[$([int]$cron.Elapsed.TotalMinutes)/$total min] ligado. IP: $env:TS_IP"
-          }
-          
+# 3. Placa de vídeo (GPU compartilhada com o PC real)
+Add-VMGpuPartitionAdapter -VMName $nome
+
+# 4. ISO e boot
+$dvd = Add-VMDvdDrive -VMName $nome -Path $iso -Passthru
+Set-VMFirmware -VMName $nome -FirstBootDevice $dvd
+
+Start-VM $nome
+vmconnect.exe localhost $nome
+
+Write-Host ""
+Write-Host "PC virtual iniciado. Instale o Windows na janela que abriu."
+Write-Host "Na instalação, crie uma conta de administrador temporária."
+Read-Host "Quando o Windows estiver instalado e na área de trabalho, aperte Enter"
+
+# 5. Entrar no Windows virtual (PowerShell Direct)
+Write-Host "Digite a conta de administrador que você criou na instalação:"
+$credAdmin = Get-Credential
+
+# 6. Criar a conta de usuário dentro do Windows virtual
+$senhaNova = Read-Host "Senha da nova conta '$usuarioNovo'" -AsSecureString
+Invoke-Command -VMName $nome -Credential $credAdmin -ArgumentList $usuarioNovo, $senhaNova -ScriptBlock {
+    param($u, $s)
+    if (-not (Get-LocalUser -Name $u -ErrorAction SilentlyContinue)) {
+        New-LocalUser -Name $u -Password $s -FullName $u -PasswordNeverExpires
+    }
+    Add-LocalGroupMember -Group "Administradores" -Member $u -ErrorAction SilentlyContinue
+    Add-LocalGroupMember -Group "Administrators" -Member $u -ErrorAction SilentlyContinue
+}
+Write-Host "Conta '$usuarioNovo' criada."
+
+# 7. Copiar o driver da GPU do PC real para o virtual
+$origem = Get-ChildItem "C:\Windows\System32\DriverStore\FileRepository" -Directory |
+          Where-Object Name -like $padraoDriver | Select-Object -First 1
+if ($origem) {
+    $zip = Join-Path $env:TEMP "driver-gpu.zip"
+    if (Test-Path $zip) { Remove-Item $zip -Force }
+    Compress-Archive -Path $origem.FullName -DestinationPath $zip
+    Copy-VMFile -VMName $nome -SourcePath $zip -DestinationPath "C:\driver-gpu.zip" `
+        -FileSource Host -CreateFullPath -Force
+    Invoke-Command -VMName $nome -Credential $credAdmin -ArgumentList $origem.Name -ScriptBlock {
+        param($pasta)
+        $dest = "C:\Windows\System32\HostDriverStore\FileRepository"
+        New-Item -ItemType Directory -Path $dest -Force | Out-Null
+        Expand-Archive -Path "C:\driver-gpu.zip" -DestinationPath $dest -Force
+        Remove-Item "C:\driver-gpu.zip" -Force
+    }
+    Write-Host "Driver copiado: $($origem.Name)"
+} else {
+    Write-Warning "Driver não encontrado com o padrão '$padraoDriver'. Copie a pasta manualmente."
+}
+
+# 8. Reiniciar para a GPU funcionar
+Restart-VM -Name $nome -Force
+Write-Host ""
+Write-Host "Pronto! Verifique a GPU no Gerenciador de Tarefas > Desempenho."
